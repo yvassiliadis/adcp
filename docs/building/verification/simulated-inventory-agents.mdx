@@ -41,7 +41,7 @@ Neither tenant requires operator authentication, so a storefront can call them w
 
 Both tenants keep a creative library for each account. Sync creatives to it with [`sync_creatives`](/docs/creative/task-reference/sync_creatives), or upload them inline on a package, and assign them to the packages you have bought.
 
-- **Formats.** [`list_creative_formats`](/docs/creative/task-reference/list_creative_formats) returns only the formats the tenant serves: display, pre-roll video and the takeover image on the ad server; the podcast spot, newsletter sponsorship and creator brief on the content platform. Name a creative's format canonically, with `format_kind` and the `params` of one of the product's `format_options` (or its `format_option_ref`); the size of the creative's image or video picks the format when `params` is omitted. A named `format_id` copied from `format_options` also works. A request whose format still matches more than one option is refused, naming them. A creative can only be assigned to a package whose product serves its format. Otherwise the request fails with [`FORMAT_NOT_SUPPORTED`](/docs/building/verification/compliance-catalog#error-code-format-not-supported).
+- **Formats.** [`list_creative_formats`](/docs/creative/task-reference/list_creative_formats) returns only the formats the tenant serves: display, pre-roll video and the takeover image on the ad server; the podcast spot, newsletter sponsorship and creator brief on the content platform. Name a creative's format canonically, with `format_kind` and the `params` of one of the product's `format_options` (or its `format_option_ref`); the size of the creative's image or video picks the format when `params` is omitted. A named `format_id` copied from `format_options` also works. A request whose format still matches more than one option is refused, naming them. A product you [seed](#test-controller-seeds) also serves the `format_options` its fixture declares; name one with its `format_option_ref`. A creative in a seeded option is held to the values that option declares: a `cta` outside its `cta_values` is refused with [`CREATIVE_VALUE_NOT_ALLOWED`](/docs/building/verification/compliance-catalog#error-code-creative-value-not-allowed). A creative can only be assigned to a package whose product serves its format. Otherwise the request fails with [`FORMAT_NOT_SUPPORTED`](/docs/building/verification/compliance-catalog#error-code-format-not-supported).
 - **Assignments.** `assignment_operations` supports `assign`, `unassign` and `replace`. A request's operations apply together or not at all. The deprecated `assignments` field still works, and reports each failed assignment in the creative's `assignment_errors`. Merges, assignment-level trackers and landing pages, installment scoping and placement routing are rejected with [`UNSUPPORTED_FEATURE`](/docs/building/verification/compliance-catalog#error-code-unsupported-feature).
 - **Review and delivery.** Every creative is approved as soon as it arrives. A buy reports `pending_creatives` while none of its live packages has a creative, then `pending_start` or `active` as usual. Delivery does not wait for a creative, though: an unassigned package delivers as the simulation's actual traffic dictates. The creatives exist to test trafficking, not to gate serving.
 - **Scope.** Creatives are private to the account that synced them, like the buys they are assigned to. Each account holds up to 200 creatives of up to 32 KiB each; reference hosted media by URL. `reset_state` clears them with the rest of your market.
@@ -55,6 +55,10 @@ Every time-dependent behaviour of these tenants reads your *sandbox clock*. Unti
 ```
 
 ```json
+{ "scenario": "sandbox_clock", "params": { "operation": "start", "to": "2026-12-06T00:00:00Z" } }
+```
+
+```json
 { "scenario": "sandbox_clock", "params": { "operation": "advance_time", "to": "2026-12-31T12:00:00Z" } }
 ```
 
@@ -63,12 +67,41 @@ Every time-dependent behaviour of these tenants reads your *sandbox clock*. Unti
 ```
 
 - `get` returns `simulated.simulated_now`, and `pinned: false` while the clock still reads the wall clock.
+- `start` pins the clock at `to`, an RFC 3339 instant in the past or the future, within ten years of the wall clock. It returns `simulated_now`, `previous_simulated_now`, `pinned: true`, `seed_id`, `season_fingerprint` and `engine_version`, as `get` and `advance_time` do (see [Versions and the market reset](#versions-and-the-market-reset)). It takes `to` only: `by` is refused with `INVALID_PARAMS`, as is a missing, malformed or out-of-range `to`. A start in the future also runs the account-request work that falls due by that instant, as `advance_time` does. It runs no market days, because a start leaves no market to run.
 - `advance_time` takes either `to` (an RFC 3339 instant) or `by` (an ISO 8601 duration in weeks, days, hours, minutes or seconds). It returns the new `simulated_now` and `days_crossed`, the number of UTC days the clock moved across. The tenant you call runs those days at once; the other runs them on your next call to it, with the same results.
-- The clock only moves forward. An earlier instant is refused with `INVALID_TRANSITION`.
+- `advance_time` only moves the clock forward: an earlier instant is refused with `INVALID_TRANSITION`. Once the clock is pinned, `start` is refused too. To start again, reset the sandbox first with `reset_state`.
 - `reset_state` on either inventory tenant unpins the clock and discards your buys on both. A `reset_state` elsewhere that unpins the clock, such as `/sales/mcp`'s, also leaves your inventory buys behind: a market that has run days the clock has not reached starts fresh.
 - You have one clock per credential. It is the same clock that `reporting_subscription_probe` `advance_time` moves on `/sales/mcp`, so moving it on either tenant moves it for both.
 
-Both tenants list `sandbox_clock`, `reset_state` and the seeds below in `list_scenarios` and in `compliance_testing.scenarios`.
+### Start on an unused sandbox
+
+`start` is the only operation that sets the clock to an earlier instant you choose, so it is accepted only while your sandbox is unused. Everything the tenants stamp from the clock would otherwise sit in the future of the new time. All of these must hold:
+
+- The clock is unpinned.
+- You have recorded no account timezone changes.
+- Every grant on your accounts is untouched: never revoked, reduced or granted again.
+- Neither tenant holds media buys, creatives or seeded products for you.
+
+`start` removes your untouched grants, which are recreated at the started clock the next time you read your accounts. It also discards an empty market.
+
+Otherwise `start` returns `INVALID_TRANSITION` with the first reason, such as `the clock is already pinned at 2026-12-31T12:00:00.000Z` or `inventory-adserver holds your media buys, creatives or seeded products`. Reset either inventory tenant with `reset_state`, then `start` again.
+
+The rule covers the state that inventory `reset_state` clears. State on `/sales/mcp` keeps the stamps it already has, such as holds, account requests and reporting subscriptions.
+
+The public sandbox credential is one caller for everyone who holds it, so they share one clock. A `start` on it moves time for all of them, and is accepted only while that sandbox is unused.
+
+A typical run:
+
+1. `reset_state`.
+2. `sandbox_clock` `start`, to the day before the first flight. Buys confirmed that day serve from the flight start.
+3. [`sync_accounts`](/docs/accounts/tasks/sync_accounts).
+4. [`get_products`](/docs/media-buy/task-reference/get_products), then [`create_media_buy`](/docs/media-buy/task-reference/create_media_buy).
+5. `sandbox_clock` `advance_time` `by` `P1D`, as many times as you need.
+6. [`get_media_buy_delivery`](/docs/media-buy/task-reference/get_media_buy_delivery).
+
+Use fresh idempotency keys on each run. The idempotency cache runs on the wall clock and survives `reset_state`, so a rerun with the same keys gets the old replies back and books nothing.
+
+Both tenants list `sandbox_clock`, `reset_state` and the seeds and simulations below in `list_scenarios` and in `compliance_testing.scenarios`.
 
 ### Test controller seeds
 
@@ -79,6 +112,15 @@ A storyboard's fixtures are seeded through the same controller, so the media-buy
 - `seed_pricing_option` prices a seeded product. A `floor_price` is the lowest bid an auction booking places, and a `fixed_price` is a guaranteed booking's rate. A seeded product with no seeded pricing option is priced like the season's own products.
 
 Seeded products are private to your credential, like your buys. A credential that never seeds sees only the season's products. `reset_state` discards your seeds with the rest of your market.
+
+### Simulated delivery
+
+The delivery storyboards inject delivery through the controller. It lands in the simulation as delivery on your sandbox day, so it counts like served delivery:
+
+- `simulate_delivery` records the `impressions`, `clicks`, `conversions` and `reported_spend` you send on the buy's live packages, shared in proportion to their budgets. It is reported at once, without the reporting delay. Without `reported_spend`, each package spends what its impressions cost at its rate. `is_final`, `finalized_at` and `measurement_window` mark the buy's delivery as provisional or final in [`get_media_buy_delivery`](/docs/media-buy/task-reference/get_media_buy_delivery), from then on.
+- `simulate_budget_spend` brings each live package of a buy, or of every buy on an account, to `spend_percentage` of its budget, with the impressions that spend buys. Spend never goes down.
+
+Both count toward each package's budget and goal, so the days that follow serve only what is left.
 
 ## What happens each simulated day
 
@@ -91,6 +133,19 @@ When the clock passes the end of a day, that day runs:
 5. **Installments run.** Each one runs, is postponed or is cancelled, as the season says. One that runs builds its audience over its channel's curve: newsletter opens over 3 days, podcast listens over 30, video views over 6 weeks.
 
 Delivery is reported once the day has closed and the product's reporting delay has passed: the next day for the websites, a day later for the podcast and the creator series. A sponsorship package keeps delivering after its flight ends, while its installments' audience builds.
+
+### What a goal is checked against
+
+The impressions available to a guaranteed package with a goal come from a dry run of the days still to come. The dry run plays each day as above on forecast impressions, fractional and with no budget limit, and writes nothing. Takeovers and sponsorships take their share first. Goals are then served in the same order, each paced to expected traffic and drawing on the forecast. The package's available impressions are the largest goal it could hold such that it delivers as well as it would alone beside the takeovers and sponsorships, and no other guaranteed booking's undelivered impressions grow by more than half an impression. A package that is paused counts as active, because it can resume. [Simulated delivery](#simulated-delivery) counts as delivered in the dry run and in every check below, so a goal the controller has met needs no room.
+
+Because pacing follows expected traffic while supply follows the forecast, the figure can sit below capacity minus your other goals. A goal that paces to expected traffic takes more than its forecast share on the days the forecast runs below expected and, because a goal never delivers ahead of its pace, the forecast's extra impressions on days it runs above expected go unsold when they come before the shortfall. [`get_products`](/docs/media-buy/task-reference/get_products) and the checks on [`create_media_buy`](/docs/media-buy/task-reference/create_media_buy) and [`update_media_buy`](/docs/media-buy/task-reference/update_media_buy) read the same figure, so a goal at the forecast's available is accepted and one more is not. The search stops within 0.05% of the largest goal that fits, so the figure reads at most that far under it.
+
+Two other changes are checked the same way, and a refusal leaves the booking as it was:
+
+- **A takeover or sponsorship** is refused with [`PRODUCT_UNAVAILABLE`](/docs/building/verification/compliance-catalog#error-code-product-unavailable) when it would leave another booking short of its goal, and its forecast shows 0 available. The check that the days are not already sold comes first.
+- **A flight end** that moves on a package with an impression goal, earlier or later, is refused when the package could no longer deliver what is left of its goal, or when the new end would starve another booking. Ending a flight today is refused while its goal is unmet. Cancel the package to stop it. A takeover's or sponsorship's end that moves later is checked for the added days only: it is refused when another takeover or sponsorship has sold them, or when it would leave another booking short of its goal. Shortening one is not checked.
+
+The engine version, `3`, covers these figures: a change to how they are found changes the version, and a market stored under another version restarts. See [Versions and the market reset](#versions-and-the-market-reset).
 
 ## How forecasts are wrong
 
@@ -147,7 +202,7 @@ The published range is the 10th to 90th percentile of the error, to first order 
 
 ### Forecasts change as you move the clock
 
-Forecasts depend on your sandbox day where a season sets a `channel_sigma` above 0, as the ad server does. There the same `get_products` call returns different numbers after you advance the clock: the midpoint of a flight's forecast moves a little, and the band narrows as the flight gets closer. Each revision is independent of the other revisions and of the forecast already published, so one forecast gives no hint of which way the next will move. The latest forecast holds everything the forecasts made before it did. Nothing is random between calls: the same call at the same simulated time returns the same forecast.
+Forecasts depend on your sandbox day where a season sets a `channel_sigma` above 0, as the ad server does. There the same `get_products` call returns different numbers after you advance the clock: the midpoint of a flight's forecast moves a little, and the band narrows as the flight gets closer. Each revision is independent of the other revisions and of the forecast already published, so one forecast gives no hint of which way the next will move. The latest forecast holds everything the forecasts made before it did. Nothing is random between calls: the same call at the same simulated time returns the same forecast. The day you set with [`start`](#start-on-an-unused-sandbox) is the day your first forecasts are built from, so it sets the lead time between your clock and a flight. Start a day before a flight and its first forecasts have a lead time of one day. Start 30 days before it and they have 30.
 
 The content tenant's `channel_sigma` is 0, so a cell-day's forecast does not change with the clock. Only the days left in the flight window and your bookings change. Forecasts differ from delivery through the cell deviation, the daily variation and the audience shocks, none of which depends on lead time. A flight that ended before the clock forecasts zero.
 
@@ -175,12 +230,12 @@ To test how robust your agent is to the sizes, the sweep levels are ×0.5, ×1 a
 
 ### Versions and the market reset
 
-Results from these tenants depend on the engine and on the season. `sandbox_clock` `get` and `advance_time` report both, inside `simulated`:
+Results from these tenants depend on the engine and on the season. `sandbox_clock` `get`, `start` and `advance_time` report them, inside `simulated`:
 
 - `engine_version`: the version of the engine's behaviour.
 - `seed_id` and `season_fingerprint`: the season's name, and a hash of every value in it.
 
-Record all three with every result, and compare only results that share them. A stored market restarts, discarding its bookings, seeded products and creatives, when the engine version, the season's `seed_id` or the season's fingerprint changes. Editing a local season file therefore restarts the stored market, even under the same `seed_id`. Give an edited season its own `seed_id` to name it. Hosted seasons are fixed. The engine version is `2` and the shipped seasons' ids are `adserver-2027-lead-time` and `content-2027-lead-time`, so a market stored under any other version or id on either tenant restarts once.
+Record all three with every result, and compare only results that share them. A stored market restarts, discarding its bookings, seeded products and creatives, when the engine version, the season's `seed_id` or the season's fingerprint changes. Editing a local season file therefore restarts the stored market, even under the same `seed_id`. Give an edited season its own `seed_id` to name it. Hosted seasons are fixed. The engine version is `3` and the shipped seasons' ids are `adserver-2027-lead-time` and `content-2027-lead-time`, so a market stored under any other version or id on either tenant restarts once.
 
 The guarantee that forecasts reveal none of the actual traffic holds within one timeline. Keep the test controller (the clock and `reset_state`) away from the agent under test.
 
@@ -195,13 +250,15 @@ The simulation is deterministic: the same calls at the same simulated times alwa
 | Content | 2027-01-18 | The Morning Brief episode `morning_brief_012` is cancelled. Its sponsor receives nothing for it. |
 | Content | 2027-01-18 | The Maker Studio video `maker_studio_006` is postponed to 2027-01-23. |
 
+A `start` before the season's first day is allowed. The market runs empty days until the season begins, and delivery starts on the season's first day.
+
 A content product lists the installments scheduled in the requested flight, with each one's `status` as known at your sandbox time: `scheduled`, then `published`, `postponed` (with the new `scheduled_at`) or `cancelled` once its date passes. A sponsorship package buys every installment of its product scheduled in its flight.
 
 ## A month in five calls
 
 On `/inventory-adserver/mcp`:
 
-1. Pin the clock before the flight: `sandbox_clock` `advance_time` `to` `2026-12-31T12:00:00Z`.
+1. Start the clock before the flight: `sandbox_clock` `start` `to` `2026-12-31T12:00:00Z`. If you have used the sandbox before, reset it first with `reset_state`.
 2. [`create_media_buy`](/docs/media-buy/task-reference/create_media_buy) for 2027-01-01 to 2027-01-31 with one package on `sports_hero_guaranteed` (`pricing_option_id` `sports_hero_guaranteed_cpm`, `impressions` 180000).
 3. `create_media_buy` for the same flight with one package on `preroll_auction` (`preroll_auction_cpm`, `bid_price` 10). Two buys keep each one's `daily_breakdown` separate.
 4. `sandbox_clock` `advance_time` `by` `P31D`.
@@ -290,6 +347,6 @@ To start from a shipped season instead of the starter, print one as YAML. The co
 npx tsx --input-type=module -e "import { seasonToYaml } from './server/src/training-agent/inventory-sim/season-file.js'; import { CONTENT_SEASON } from './server/src/training-agent/inventory-sim/engine/index.js'; process.stdout.write(seasonToYaml(CONTENT_SEASON))" > my-season.yaml
 ```
 
-To use the library directly, `traffic.day(d)` returns `expected` and `actual` tables. `ForecastResult.sigma` is the standard deviation of the forecast error on a log scale. Its `low` and `high` are built on capacity, net of bookings, and capped at what the budget buys. A forecast's clicks and conversions use the expected rates. To use a season without a server, read it with `readSeasonFile` from `server/src/training-agent/inventory-sim/season-file.ts`, and pass the result to `InventorySimulation.create(seed, nowMs)`, where `nowMs` is the start instant, from `server/src/training-agent/inventory-sim/engine/`.
+To use the library directly, `traffic.day(d)` returns `expected` and `actual` tables. `ForecastResult.sigma` is the standard deviation of the forecast error on a log scale. Its `low` and `high` are built on capacity, net of bookings, and capped at what the budget buys. Bookings here is `booked`, which is capacity minus available, so it counts the unsold slack described in [What a goal is checked against](#what-a-goal-is-checked-against) and can exceed the goals it nets. A forecast's clicks and conversions use the expected rates. To use a season without a server, read it with `readSeasonFile` from `server/src/training-agent/inventory-sim/season-file.ts`, and pass the result to `InventorySimulation.create(seed, nowMs)`, where `nowMs` is the start instant, from `server/src/training-agent/inventory-sim/engine/`.
 
 The engine behind these tenants lives in `server/src/training-agent/inventory-sim/engine/` and has no dependencies on the rest of the test agent, so it can move into `@adcp/sdk` if that proves useful.

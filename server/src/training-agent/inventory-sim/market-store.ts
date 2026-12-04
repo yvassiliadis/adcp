@@ -49,6 +49,10 @@ export interface PackageRecord {
   creative_assignments?: AssignmentRecord[];
   /** The buyer's opaque package correlation data, echoed unchanged. */
   context?: Record<string, unknown>;
+  /** The measurement window the package's billing reconciles on
+   * (measurement_terms.billing_measurement.measurement_window), when the
+   * buyer named one. */
+  billing_measurement_window?: string;
 }
 
 export interface MediaBuyRecord {
@@ -67,6 +71,17 @@ export interface MediaBuyRecord {
   /** The buyer's opaque media-buy correlation data from create_media_buy,
    * echoed unchanged on reads. */
   context?: Record<string, unknown>;
+  /** Whether the buy's reported delivery is final, as the test controller's
+   * simulate_delivery last set it. Absent until then: the report does not
+   * tell provisional from final. */
+  finality?: DeliveryFinality;
+}
+
+export interface DeliveryFinality {
+  is_final: boolean;
+  /** Only when final. */
+  finalized_at?: string;
+  measurement_window?: string;
 }
 
 export interface MarketDocument extends Record<string, unknown> {
@@ -153,6 +168,24 @@ export async function advanceMarket(tenantId: string, seed: SeasonSeed, principa
   const ran = new InventorySimulation(seed, doc.sim, engineProducts(seed, doc.seeded)).advanceTo(sandboxNowMs(sandbox.doc));
   if (ran.length > 0) sandbox.session.principalConfigurations.set(key, doc);
   return ran.length;
+}
+
+/** Whether the caller's stored market on each tenant holds media buys,
+ * creatives or seeded products. A tenant with no stored market has none. */
+export async function callerMarketContents(
+  principal: string | undefined,
+  tenantIds: readonly string[],
+): Promise<Array<{ tenantId: string; hasContent: boolean }>> {
+  const sandbox = await loadSandbox(principal);
+  return tenantIds.map(tenantId => {
+    const stored = sandbox.session.principalConfigurations.get(marketKey(tenantId, principal)) as MarketDocument | undefined;
+    const hasContent = stored !== undefined
+      && (stored.media_buys.length > 0
+        || (stored.creatives?.length ?? 0) > 0
+        || (stored.seeded?.products?.length ?? 0) > 0
+        || (stored.seeded?.pricing_options?.length ?? 0) > 0);
+    return { tenantId, hasContent };
+  });
 }
 
 /** Discard the caller's market on a tenant. */
